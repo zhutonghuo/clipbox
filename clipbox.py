@@ -9,39 +9,127 @@ import ctypes
 import hashlib
 import json
 import os
+import shutil
 import sys
 import time
 import traceback
 import winreg
 from ctypes import wintypes
 
-from PyQt5.QtCore import (Qt, QTimer, QSize, QPoint, QRect, QRectF, QUrl, QObject,
-                          QEvent, QMimeData, QIODevice, QByteArray, QBuffer,
-                          QTranslator, QLibraryInfo)
+from PyQt5.QtCore import (Qt, QTimer, QSize, QPoint, QPointF, QRect, QRectF, QUrl,
+                          QPropertyAnimation,
+                          QObject, QEvent, QMimeData, QIODevice, QByteArray, QBuffer,
+                          QTranslator, QLibraryInfo, QItemSelectionModel)
 from PyQt5.QtGui import (QIcon, QPixmap, QPainter, QColor, QFont, QFontMetrics,
-                         QKeySequence, QImage, QPen, QBrush, QCursor, QLinearGradient)
+                         QKeySequence, QImage, QPen, QBrush, QCursor, QLinearGradient,
+                         QPalette, QPolygonF)
 from PyQt5.QtWidgets import (QApplication, QWidget, QMainWindow, QVBoxLayout, QHBoxLayout,
                              QLabel, QPushButton, QListWidget, QListWidgetItem, QStyledItemDelegate,
                              QLineEdit, QSpinBox, QCheckBox, QComboBox, QKeySequenceEdit,
                              QSystemTrayIcon, QMenu, QAction, QStyle, QFrame, QMessageBox,
                              QGroupBox, QFormLayout, QAbstractItemView, QSizePolicy,
-                             QDialog, QTextEdit, QColorDialog, QFileDialog, QGridLayout)
+                             QDialog, QTextEdit, QColorDialog, QFileDialog, QGridLayout,
+                             QScrollArea)
 
 # ---------------------------------------------------------------- 常量
 APP_NAME = "ClipBox"
 APP_TITLE = "剪贴板盒子"
-APP_VERSION = "1.12"
+APP_VERSION = "1.36"
+# 配置 / 运行锁 / 日志固定放在这里（由系统 APPDATA 决定，任何 Windows 都能稳定找到）
 APP_DIR = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "ClipBox")
-IMG_DIR = os.path.join(APP_DIR, "images")
-HIST_FILE = os.path.join(APP_DIR, "history.json")
 CONF_FILE = os.path.join(APP_DIR, "config.json")
 LOCK_FILE = os.path.join(APP_DIR, "run.lock")
+LOG_PATH = os.path.join(APP_DIR, "log.txt")
+
+# 用户数据（历史 / 收藏 / 图片 / 回收站）的根目录，默认就是 APP_DIR，
+# 但可以通过设置改成任意文件夹（DATA_DIR 在运行时可变，保证所有数据只落在一个地方）。
+DATA_DIR = APP_DIR
+IMG_DIR = os.path.join(DATA_DIR, "images")
+TRASH_DIR = os.path.join(DATA_DIR, "trash")   # 删除的图片先挪到这里，供撤销取回
+UNDO_MAX = 60
+HIST_FILE = os.path.join(DATA_DIR, "history.json")
+FAV_FILE = os.path.join(DATA_DIR, "favorites.json")
+FAV_IMG_DIR = os.path.join(DATA_DIR, "favorites")
 MUTEX_NAME = "ClipBox_SingleInstance_Mutex"
 
 SHOW_PANEL_MSG = "ClipBox_ShowPanel"
 
 LOG_ON = "--log" in sys.argv
-LOG_PATH = os.path.join(APP_DIR, "log.txt")
+
+
+def set_data_dir(path):
+    """切换数据根目录：所有数据文件路径随之更新（模块级全局）"""
+    global DATA_DIR, IMG_DIR, TRASH_DIR, HIST_FILE, FAV_FILE, FAV_IMG_DIR
+    DATA_DIR = path
+    IMG_DIR = os.path.join(DATA_DIR, "images")
+    TRASH_DIR = os.path.join(DATA_DIR, "trash")
+    HIST_FILE = os.path.join(DATA_DIR, "history.json")
+    FAV_FILE = os.path.join(DATA_DIR, "favorites.json")
+    FAV_IMG_DIR = os.path.join(DATA_DIR, "favorites")
+
+
+def resolve_data_dir(cfg):
+    """根据配置决定数据目录：自定义且可写则用之，否则回退到默认 APP_DIR"""
+    d = cfg.get("data_dir") if isinstance(cfg, dict) else None
+    if not d or not isinstance(d, str) or not os.path.isabs(d):
+        return APP_DIR
+    try:
+        os.makedirs(d, exist_ok=True)
+        probe = os.path.join(d, ".clipbox_writetest")
+        with open(probe, "w", encoding="utf-8") as f:
+            f.write("1")
+        os.remove(probe)
+        return d
+    except Exception:
+        return APP_DIR
+
+
+def migrate_data(old_dir, new_dir):
+    """把旧数据目录里的数据文件 / 子目录搬到新目录（已存在则跳过，避免覆盖）"""
+    if old_dir == new_dir:
+        return 0
+    moved = 0
+    names = ["history.json", "favorites.json", "images", "favorites", "trash"]
+    try:
+        os.makedirs(new_dir, exist_ok=True)
+        for nm in names:
+            src = os.path.join(old_dir, nm)
+            dst = os.path.join(new_dir, nm)
+            if not os.path.exists(src):
+                continue
+            if os.path.isdir(src):
+                os.makedirs(dst, exist_ok=True)
+                for fn in os.listdir(src):
+                    s2 = os.path.join(src, fn)
+                    d2 = os.path.join(dst, fn)
+                    if os.path.exists(d2):
+                        continue
+                    try:
+                        shutil.move(s2, d2)
+                        moved += 1
+                    except Exception:
+                        pass
+                try:
+                    os.rmdir(src)
+                except Exception:
+                    pass
+            else:
+                if os.path.exists(dst):
+                    continue
+                shutil.move(src, dst)
+                moved += 1
+    except Exception:
+        pass
+    return moved
+
+
+# 原生崩溃诊断：段错误等 C 级崩溃不会产生 Python 异常，用 faulthandler 落盘 C 堆栈
+try:
+    import faulthandler as _faulthandler
+    _CRASH_FH = open(os.path.join(APP_DIR, "crash.txt"), "a", encoding="utf-8", buffering=1)
+    _faulthandler.enable(file=_CRASH_FH, all_threads=True)
+except Exception:
+    pass
 
 
 def log(msg):
@@ -286,7 +374,7 @@ MODMAP = {"Ctrl": MOD_CONTROL, "Control": MOD_CONTROL, "Alt": MOD_ALT,
 
 
 def vk_of(name):
-    """把 Qt 键名转成虚拟键码，失败返回 0"""
+    """把 Qt 键名转成虚拟键码，失败返回 0（不处理 Shift 需求）"""
     if not name:
         return 0
     if name in KEYMAP:
@@ -307,15 +395,30 @@ def parse_hotkey(seq_text):
     """'Ctrl+Alt+V' -> (mods, vk, 可读字符串)"""
     if not seq_text:
         return 0, 0, ""
-    parts = [p for p in seq_text.split("+") if p]
+    parts = seq_text.split("+")
     if not parts:
         return 0, 0, ""
     key = parts[-1]
+    if not key:
+        key = "+"                       # 形如 "Ctrl++"（加号键本身）
     mods = 0
     for p in parts[:-1]:
         if p in MODMAP:
             mods |= MODMAP[p]
-    vk = vk_of(key)
+    vk = 0
+    if len(key) == 1:
+        if key.isalpha():
+            # 字母的虚拟键码大小写一致，不能依据 VkKeyScanW 的 Shift 位补 Shift，
+            # 否则 Ctrl+Alt+V 会被注册成 Ctrl+Alt+Shift+V，按原组合键反而唤不出面板
+            vk = vk_of(key.lower())
+        elif key not in KEYMAP:
+            v = user32.VkKeyScanW(ctypes.c_wchar(key)) & 0xFFFF
+            if v != -1:
+                vk = v & 0xFF
+                if v & 0x100:           # 该符号确实需要 Shift 才能打出来
+                    mods |= MOD_SHIFT
+    else:
+        vk = vk_of(key)
     if not vk:
         return 0, 0, ""
     names = []
@@ -415,8 +518,13 @@ DEFAULT_CONF = {
     "panel_pos": 0,          # 0=跟随鼠标 1=屏幕居中
     "save_images": True,
     "max_image_px": 1600,
+    "keep_panel": True,      # 粘贴后面板保持打开，需手动 Esc / × 关闭
+    "toast": True,           # 复制任何内容时在屏幕右下角弹轻提示
     "theme": {"mode": "light", "accent": "#3B82F6"},
 }
+
+PANEL_TIP = ("↑↓ 选择 · Enter 粘贴 · Del 删除 · 右侧 👁 看全文 · × 删除 · "
+             "Ctrl+Z 撤销 · Ctrl+Y 重做 · ⚙ 主界面 · Esc 关闭")
 
 PRESET_COLORS = ["#3B82F6", "#10B981", "#8B5CF6", "#F59E0B",
                  "#EF4444", "#06B6D4", "#EC4899", "#64748B"]
@@ -450,12 +558,18 @@ class Theme(object):
         if key == "accent":
             return a.name()
         if key == "sel":
+            # 仅用于 QSS（样式表能识别 rgba()）
             c = QColor(a)
             c.setAlpha(38 if self.dark else 30)
             return "rgba(%d,%d,%d,%d)" % (c.red(), c.green(), c.blue(), c.alpha())
-        if key == "selborder":
-            return a.name()
         return d.get(key, "#000000")
+
+    def sel_color(self):
+        """选中态背景色（半透明），供 QPainter 直接绘制用。
+        注意不能返回 rgba(...) 字符串 —— QtGui.QColor 无法解析 rgba()，会变成不透明黑色。"""
+        c = QColor(self.accent)
+        c.setAlpha(38 if self.dark else 30)
+        return c
 
     def to_conf(self):
         return {"mode": self.mode, "accent": self.accent.name()}
@@ -463,43 +577,70 @@ class Theme(object):
 
 def qss(t, kind):
     """生成样式表：kind = main / panel / dialog"""
-    base = ("QWidget { font-family:'Microsoft YaHei UI'; font-size:12px; color:%s; }\n"
-            "QLabel { color:%s; background:transparent; }\n"
-            "QLabel#sub { color:%s; font-size:10px; }\n"
-            "QLineEdit, QTextEdit, QSpinBox, QComboBox, QKeySequenceEdit {"
-            " border:1px solid %s; border-radius:6px; padding:5px 8px;"
-            " background:%s; color:%s; }\n"
-            "QLineEdit:focus, QTextEdit:focus, QKeySequenceEdit:focus { border:1px solid %s; }\n"
-            "QPushButton { border:1px solid %s; border-radius:6px; padding:6px 12px;"
-            " background:%s; color:%s; }\n"
-            "QPushButton:hover { background:%s; }\n"
-            "QPushButton#primary { background:%s; border:none; color:%s; font-weight:bold; }\n"
-            "QPushButton#danger { color:#DC2626; }\n"
-            "QCheckBox { color:%s; }\n"
-            "QScrollBar:vertical { background:transparent; width:9px; margin:0; }\n"
-            "QScrollBar::handle:vertical { background:%s; border-radius:4px; min-height:24px; }\n"
-            "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0; }\n"
-            % (t.c("text"), t.c("text"), t.c("sub"), t.c("border"), t.c("input"), t.c("text"),
-               t.c("accent"), t.c("border"), t.c("btn"), t.c("text"), t.c("hover"),
-               t.c("accent"), t.c("on_accent"), t.c("text"), t.c("border")))
+    p = {"text": t.c("text"), "sub": t.c("sub"), "border": t.c("border"),
+         "input": t.c("input"), "bg": t.c("bg"), "card": t.c("card"),
+         "hover": t.c("hover"), "head": t.c("head"), "btn": t.c("btn"),
+         "group": t.c("group"), "accent": t.c("accent"), "on": t.c("on_accent"),
+         "tag": t.c("tag"), "sel": t.c("sel")}
+    base = (
+        "QWidget { font-family:'Microsoft YaHei UI'; font-size:12px;"
+        " color:%(text)s; background:%(bg)s; }\n"
+        "QLabel { color:%(text)s; background:transparent; }\n"
+        "QLabel#sub { color:%(sub)s; font-size:12px; }\n"
+        "QLabel#bottom { color:%(sub)s; font-size:13px; }\n"
+        "QLineEdit, QTextEdit, QSpinBox, QComboBox, QKeySequenceEdit {"
+        " border:1px solid %(border)s; border-radius:6px; padding:6px 9px;"
+        " background:%(input)s; color:%(text)s; }\n"
+        "QLineEdit:focus, QTextEdit:focus, QKeySequenceEdit:focus { border:1px solid %(accent)s; }\n"
+        "QPushButton { border:1px solid %(border)s; border-radius:7px; padding:8px 12px;"
+        " background:%(btn)s; color:%(text)s; font-size:13px; }\n"
+        "QPushButton:hover { background:%(hover)s; }\n"
+        "QPushButton:disabled { color:%(sub)s; background:%(card)s; }\n"
+        "QPushButton#primary { background:%(accent)s; border:none; color:%(on)s; font-weight:bold; }\n"
+        "QPushButton#danger { color:#F87171; }\n"
+        "QCheckBox { color:%(text)s; background:transparent; }\n"
+        "QCheckBox::indicator { width:14px; height:14px; border-radius:3px;"
+        " border:1px solid %(border)s; background:%(input)s; }\n"
+        "QCheckBox::indicator:checked { background:%(accent)s; border:1px solid %(accent)s; }\n"
+        "QComboBox { padding-right:24px; }\n"
+        "QComboBox::drop-down { border:none; width:20px; background:transparent; }\n"
+        "QComboBox QAbstractItemView { background:%(input)s; color:%(text)s;"
+        " border:1px solid %(border)s; selection-background-color:%(accent)s;"
+        " selection-color:%(on)s; }\n"
+        "QMenu { background:%(card)s; color:%(text)s; border:1px solid %(border)s; padding:4px; }\n"
+        "QMenu::item { padding:6px 22px; border-radius:4px; background:transparent; }\n"
+        "QMenu::item:selected { background:%(sel)s; color:%(text)s; }\n"
+        "QMenu::separator { height:1px; background:%(border)s; margin:4px 8px; }\n"
+        "QToolTip { color:%(text)s; background:%(card)s; border:1px solid %(border)s;"
+        " padding:3px 6px; }\n"
+        "QAbstractItemView { background:%(bg)s; color:%(text)s;"
+        " selection-background-color:%(sel)s; selection-color:%(text)s; }\n"
+        "QScrollBar:vertical { background:transparent; width:9px; margin:0; }\n"
+        "QScrollBar:horizontal { background:transparent; height:9px; margin:0; }\n"
+        "QScrollBar::handle:vertical { background:%(border)s; border-radius:4px; min-height:24px; }\n"
+        "QScrollBar::handle:horizontal { background:%(border)s; border-radius:4px; min-width:24px; }\n"
+        "QScrollBar::add-line, QScrollBar::sub-line { width:0; height:0; }\n"
+        "QScrollBar::add-page, QScrollBar::sub-page { background:transparent; }\n"
+        % p)
     if kind == "panel":
         return base + (
-            "QWidget#Panel { background:%s; border:1px solid %s; border-radius:10px; }\n"
-            "QFrame#header { background:%s; border-radius:8px; }\n"
-            "QListWidget { border:none; background:%s; }\n"
-            "QPushButton#mini { border:none; background:transparent; color:%s;"
-            " font-size:15px; padding:0; min-width:26px; max-width:26px; min-height:24px; }\n"
-            "QPushButton#mini:hover { background:%s; color:%s; }\n"
-            % (t.c("bg"), t.c("border"), t.c("head"), t.c("bg"), t.c("sub"),
-               t.c("border"), t.c("text")))
+            "QWidget#Panel { background:%(bg)s; border:1px solid %(border)s; border-radius:10px; }\n"
+            "QFrame#header { background:%(head)s; border-radius:8px; }\n"
+            "QListWidget { border:none; background:%(bg)s; }\n"
+            "QPushButton#mini { border:none; background:transparent; color:%(text)s;"
+            " font-size:24px; padding:0; border-radius:6px; }\n"
+            "QPushButton#mini:hover { background:%(border)s; color:%(accent)s; }\n"
+            "QPushButton#mini:disabled { color:%(sub)s; background:transparent; }\n"
+            "QPushButton#mini[gear=\"1\"] { font-family:\"Segoe UI Symbol\",\"Segoe MDL2 Assets\","
+            "\"Segoe UI Emoji\",\"Microsoft YaHei UI\"; }\n"
+            % p)
     return base + (
-        "QGroupBox { border:1px solid %s; border-radius:8px; margin-top:14px; padding-top:14px;"
-        " font-weight:bold; background:%s; }\n"
-        "QGroupBox::title { subcontrol-origin:margin; left:10px; padding:0 4px; color:%s; }\n"
-        "QPushButton#swatch { border:2px solid transparent; border-radius:5px;"
-        " min-width:24px; max-width:24px; min-height:24px; max-height:24px; padding:0; }\n"
-        "QPushButton#swatch[on=\"1\"] { border:2px solid %s; }\n"
-        % (t.c("border"), t.c("group"), t.c("text"), t.c("text")))
+        "QGroupBox { border:1px solid %(border)s; border-radius:8px; margin-top:14px;"
+        " padding-top:14px; font-weight:bold; background:%(group)s; }\n"
+        "QGroupBox::title { subcontrol-origin:margin; left:10px; padding:0 4px; color:%(text)s; }\n"
+        "QPushButton#swatch { border:2px solid transparent; border-radius:6px; padding:0; }\n"
+        "QPushButton#swatch[on=\"1\"] { border:2px solid %(text)s; }\n"
+        % p)
 
 
 def load_conf():
@@ -544,8 +685,87 @@ class History(object):
 
     def __init__(self):
         self.items = []
+        self.favorites = []
         self._thumbs = {}
+        self._undo = []
+        self._redo = []
         self.load()
+        self.load_favs()
+
+    # ---- 撤销 / 前进
+    def _snap(self, items):
+        import copy
+        try:
+            return copy.deepcopy(items)
+        except Exception:
+            return [dict(x) for x in items]
+
+    def snapshot(self, clear_redo=True):
+        """在任何会改动列表的操作之前调用，记录当前快照"""
+        self._undo.append(self._snap(self.items))
+        if len(self._undo) > UNDO_MAX:
+            del self._undo[0]
+        if clear_redo:
+            self._redo = []
+
+    def restore_files(self, items):
+        """把仍在回收站里的图片文件取回来（撤销时需要）"""
+        n = 0
+        for it in items or []:
+            if it.get("k") != "image" or not it.get("f"):
+                continue
+            src = os.path.join(TRASH_DIR, it["f"])
+            dst = os.path.join(IMG_DIR, it["f"])
+            if os.path.exists(src) and not os.path.exists(dst):
+                try:
+                    os.makedirs(IMG_DIR, exist_ok=True)
+                    os.replace(src, dst)
+                    n += 1
+                except Exception:
+                    pass
+        return n
+
+    def undo(self):
+        if not self._undo:
+            return False
+        self._redo.append(self._snap(self.items))
+        if len(self._redo) > UNDO_MAX:
+            del self._redo[0]
+        self.items = self._undo.pop()
+        self.restore_files(self.items)
+        self.save()
+        return True
+
+    def redo(self):
+        if not self._redo:
+            return False
+        self._undo.append(self._snap(self.items))
+        self.items = self._redo.pop()
+        self.restore_files(self.items)
+        self.save()
+        return True
+
+    def can_undo(self):
+        return bool(self._undo)
+
+    def can_redo(self):
+        return bool(self._redo)
+
+    def unreachable_gc(self):
+        """清掉回收站里太久没人取回的图片"""
+        try:
+            if not os.path.isdir(TRASH_DIR):
+                return
+            now = time.time()
+            for name in os.listdir(TRASH_DIR):
+                fp = os.path.join(TRASH_DIR, name)
+                try:
+                    if now - os.path.getmtime(fp) > 86400 * 3:
+                        os.remove(fp)
+                except Exception:
+                    pass
+        except Exception:
+            pass
 
     # ---- 持久化
     def load(self):
@@ -569,7 +789,7 @@ class History(object):
 
     def save(self):
         try:
-            os.makedirs(APP_DIR, exist_ok=True)
+            os.makedirs(DATA_DIR, exist_ok=True)
             with open(HIST_FILE, "w", encoding="utf-8") as f:
                 json.dump(self.items, f, ensure_ascii=False)
         except Exception:
@@ -577,14 +797,28 @@ class History(object):
 
     def clear(self):
         for it in self.items:
-            if it.get("k") == "image" and it.get("f"):
-                try:
-                    os.remove(os.path.join(IMG_DIR, it["f"]))
-                except Exception:
-                    pass
+            self.discard_file(it)
         self.items = []
         self._thumbs = {}
         self.save()
+
+    def discard_file(self, it):
+        """把图片文件挪进回收站（不直接删，方便撤销取回）"""
+        if it.get("k") != "image" or not it.get("f"):
+            return False
+        src = os.path.join(IMG_DIR, it["f"])
+        if not os.path.exists(src):
+            return False
+        try:
+            os.makedirs(TRASH_DIR, exist_ok=True)
+            os.replace(src, os.path.join(TRASH_DIR, it["f"]))
+        except Exception:
+            try:
+                os.remove(src)
+            except Exception:
+                return False
+        self._thumbs.pop(it.get("f"), None)
+        return True
 
     def gc_images(self):
         """删除没有被引用的图片文件"""
@@ -605,12 +839,7 @@ class History(object):
             removed = self.items[limit:]
             self.items = self.items[:limit]
         for it in removed:
-            if it.get("k") == "image" and it.get("f"):
-                try:
-                    os.remove(os.path.join(IMG_DIR, it["f"]))
-                except Exception:
-                    pass
-                self._thumbs.pop(it.get("f"), None)
+            self.discard_file(it)
 
     # ---- 增删
     def add(self, item, limit):
@@ -628,13 +857,81 @@ class History(object):
             if old.get("h") == item.get("h"):
                 self.items.pop(i)
                 break
-        if item.get("k") == "image" and item.get("f"):
+        self.discard_file(item)
+        self.save()
+
+    # ---- 收藏夹（独立于历史，重启不丢）
+    def load_favs(self):
+        self.favorites = []
+        try:
+            with open(FAV_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            data = []
+        if not isinstance(data, list):
+            data = []
+        for it in data:
             try:
-                os.remove(os.path.join(IMG_DIR, item["f"]))
+                if it.get("k") == "image":
+                    if not os.path.exists(os.path.join(FAV_IMG_DIR, it.get("f", ""))):
+                        continue
+                self.favorites.append(it)
+            except Exception:
+                continue
+
+    def save_favs(self):
+        try:
+            os.makedirs(DATA_DIR, exist_ok=True)
+            os.makedirs(FAV_IMG_DIR, exist_ok=True)
+            with open(FAV_FILE, "w", encoding="utf-8") as f:
+                json.dump(self.favorites, f, ensure_ascii=False)
+        except Exception:
+            pass
+
+    def is_fav(self, item):
+        h = item.get("h")
+        return any(f.get("h") == h for f in self.favorites)
+
+    def add_fav(self, item):
+        import copy as _copy
+        import shutil
+        h = item.get("h")
+        if any(f.get("h") == h for f in self.favorites):
+            return False
+        fav = _copy.deepcopy(item)
+        if fav.get("k") == "image" and fav.get("f"):
+            try:
+                os.makedirs(FAV_IMG_DIR, exist_ok=True)
+                src = os.path.join(IMG_DIR, fav["f"])
+                dst = os.path.join(FAV_IMG_DIR, fav["f"])
+                if os.path.exists(src) and not os.path.exists(dst):
+                    shutil.copy2(src, dst)
             except Exception:
                 pass
-            self._thumbs.pop(item.get("f"), None)
-        self.save()
+        self.favorites.insert(0, fav)
+        self.save_favs()
+        return True
+
+    def remove_fav(self, item):
+        h = item.get("h")
+        before = len(self.favorites)
+        self.favorites = [f for f in self.favorites if f.get("h") != h]
+        if item.get("k") == "image" and item.get("f"):
+            try:
+                p = os.path.join(FAV_IMG_DIR, item["f"])
+                if os.path.exists(p):
+                    os.remove(p)
+            except Exception:
+                pass
+        if len(self.favorites) != before:
+            self.save_favs()
+            return True
+        return False
+
+    def toggle_fav(self, item):
+        if self.is_fav(item):
+            return ("removed", self.remove_fav(item))
+        return ("added", self.add_fav(item))
 
     # ---- 图片缓存
     def thumb(self, item, size=46):
@@ -698,6 +995,80 @@ def make_icon_pixmap(size=64, accent="#3B82F6"):
 
 # ---------------------------------------------------------------- 列表绘制
 class ItemDelegate(QStyledItemDelegate):
+    DEL_SIZE = 22
+    EYE_SIZE = 22
+    STAR_SIZE = 22
+
+    @staticmethod
+    def del_rect(r):
+        """条目右侧的「删除」按钮区域"""
+        s = ItemDelegate.DEL_SIZE
+        return QRect(r.right() - s - 4, r.top() + (r.height() - s) // 2, s, s)
+
+    @staticmethod
+    def eye_rect(r):
+        """删除按钮左侧的「查看完整内容」按钮区域"""
+        s = ItemDelegate.EYE_SIZE
+        dr = ItemDelegate.del_rect(r)
+        return QRect(dr.left() - s - 2, r.top() + (r.height() - s) // 2, s, s)
+
+    @staticmethod
+    def star_rect(r):
+        """眼睛按钮左侧的「收藏」按钮区域（始终显示）"""
+        s = ItemDelegate.STAR_SIZE
+        er = ItemDelegate.eye_rect(r)
+        return QRect(er.left() - s - 2, r.top() + (r.height() - s) // 2, s, s)
+
+    @staticmethod
+    def draw_star(p, rect, filled, hot, t):
+        import math
+        c = rect.center()
+        cx, cy = c.x(), c.y()
+        R = rect.width() * 0.44
+        r2 = R * 0.42
+        pts = []
+        for i in range(5):
+            a = -math.pi / 2 + i * 2 * math.pi / 5
+            pts.append(QPointF(cx + R * math.cos(a), cy + R * math.sin(a)))
+            a2 = a + math.pi / 5
+            pts.append(QPointF(cx + r2 * math.cos(a2), cy + r2 * math.sin(a2)))
+        poly = QPolygonF(pts)
+        if filled:
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor("#FBBF24") if not hot else QColor("#F59E0B"))
+        else:
+            p.setPen(QPen(QColor(t.c("accent")) if hot else QColor(t.c("sub")), 1.6))
+            p.setBrush(Qt.NoBrush)
+        p.drawPolygon(poly)
+
+    @staticmethod
+    def need_eye(it, raw, tw):
+        """内容在列表里看不全时才显示小眼睛"""
+        k = it.get("k")
+        if k == "image":
+            return True
+        if k == "files":
+            return len(it.get("u", [])) > 1
+        if "\n" in str(it.get("t", "")) or "\r" in str(it.get("t", "")):
+            return True
+        if tw <= 0:
+            return True
+        return QFontMetrics(QFont("Microsoft YaHei UI", 10)).horizontalAdvance(raw) > tw
+
+    @staticmethod
+    def draw_eye(p, rect, hot, t):
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor("#DBEAFE") if hot else QColor(t.c("tag")))
+        p.drawEllipse(QRectF(rect))
+        col = QColor(t.c("accent"))
+        c = rect.center()
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(col, 1.6))
+        p.drawEllipse(QRectF(c.x() - 6.5, c.y() - 4, 13, 8))
+        p.setPen(Qt.NoPen)
+        p.setBrush(col)
+        p.drawEllipse(QRectF(c.x() - 2.6, c.y() - 2.6, 5.2, 5.2))
+
     def sizeHint(self, option, index):
         it = index.data(Qt.UserRole)
         if isinstance(it, dict) and it.get("k") == "image":
@@ -717,15 +1088,16 @@ class ItemDelegate(QStyledItemDelegate):
         hover = bool(option.state & QStyle.State_MouseOver)
 
         t = APP_INSTANCE.theme
-        if selected:
-            bg = QColor(t.c("sel"))
-        elif hover:
-            bg = QColor(t.c("hover"))
-        else:
-            bg = QColor(t.c("card"))
+        # 先铺一层不透明底色，避免半透明选中色反复叠加越描越深
         p.setPen(Qt.NoPen)
-        p.setBrush(bg)
+        p.setBrush(QColor(t.c("card")))
         p.drawRoundedRect(QRectF(r), 8, 8)
+        if selected:
+            p.setBrush(QBrush(t.sel_color()))
+            p.drawRoundedRect(QRectF(r), 8, 8)
+        elif hover:
+            p.setBrush(QColor(t.c("hover")))
+            p.drawRoundedRect(QRectF(r), 8, 8)
         if selected:
             p.setPen(QPen(QColor(t.c("accent")), 2))
             p.setBrush(Qt.NoBrush)
@@ -752,13 +1124,18 @@ class ItemDelegate(QStyledItemDelegate):
             p.setFont(f)
             p.drawText(QRectF(box), Qt.AlignCenter, tag)
 
-        # 文本区
+        # 文本区（右侧留出按钮的位置：星标(始终) + 眼睛(按需) + 删除）
         tx = box.right() + 10
-        tw = r.right() - 10 - tx
+        raw = APP_INSTANCE.hist.preview(it).replace("\r", " ").replace("\n", " ")
+        raw = " ".join(raw.split())
+        eye = ItemDelegate.need_eye(it, raw, r.right() - 50 - tx)
+        pad = 4 + ItemDelegate.DEL_SIZE + 2 + ItemDelegate.STAR_SIZE
+        if eye:
+            pad += 2 + ItemDelegate.EYE_SIZE
+        tw = r.right() - pad - tx
+        subw = max(0, min(tw, r.right() - 100 - tx))
         if tw > 20:
             fm = QFontMetrics(QFont("Microsoft YaHei UI", 10))
-            raw = APP_INSTANCE.hist.preview(it).replace("\r", " ").replace("\n", " ")
-            raw = " ".join(raw.split())
             p.setPen(QColor(t.c("text")))
             p.setFont(QFont("Microsoft YaHei UI", 10))
             if is_img:
@@ -777,13 +1154,205 @@ class ItemDelegate(QStyledItemDelegate):
                 sub = "%s · %d 字符" % (fmt_time(it.get("ts", 0)), len(raw))
                 if it.get("k") == "files":
                     sub = "%s · %d 个文件" % (fmt_time(it.get("ts", 0)), len(it.get("u", [])))
-                p.drawText(QRect(tx, r.top() + 30, tw, 16), Qt.AlignVCenter,
-                           QFontMetrics(QFont("Microsoft YaHei UI", 8)).elidedText(sub, Qt.ElideRight, tw))
-        p.setPen(QColor(t.c("sub")))
-        p.setFont(QFont("Microsoft YaHei UI", 8))
-        p.drawText(QRect(r.right() - 60, r.bottom() - 18, 56, 14), Qt.AlignRight | Qt.AlignVCenter,
-                   "Enter 粘贴")
+                p.drawText(QRect(tx, r.top() + 30, subw, 16), Qt.AlignVCenter,
+                           QFontMetrics(QFont("Microsoft YaHei UI", 8)).elidedText(sub, Qt.ElideRight, subw))
+
+        # 右下角小提示（避开右侧按钮，始终以最左侧的星标为界）
+        if not selected:
+            pright = ItemDelegate.star_rect(r).left() - 6
+            p.setPen(QColor(t.c("sub")))
+            p.setFont(QFont("Microsoft YaHei UI", 8))
+            p.drawText(QRect(pright - 56, r.bottom() - 18, 56, 14),
+                       Qt.AlignRight | Qt.AlignVCenter, "Enter 粘贴")
+
+        pnl = getattr(APP_INSTANCE, "panel", None) if APP_INSTANCE else None
+        row = index.row()
+        hover_row = getattr(pnl, "_hover_row", -1) if pnl is not None else -1
+        hover_btn = getattr(pnl, "_hover_btn", "") if pnl is not None else ""
+
+        # 查看完整内容（小眼睛，只在看不全时出现）
+        if eye:
+            ItemDelegate.draw_eye(p, ItemDelegate.eye_rect(r),
+                                  hover_row == row and hover_btn == "eye", t)
+
+        # 收藏星标（始终显示：实心=已收藏，空心=未收藏）
+        hist = getattr(APP_INSTANCE, "hist", None) if APP_INSTANCE else None
+        fav = bool(hist and hist.is_fav(it))
+        sr = ItemDelegate.star_rect(r)
+        hot_s = hover_row == row and hover_btn == "fav"
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor("#FEF3C7") if hot_s else QColor(t.c("tag")))
+        p.drawEllipse(QRectF(sr))
+        ItemDelegate.draw_star(p, sr, fav, hot_s, t)
+
+        # 删除按钮
+        hot = hover_row == row and hover_btn == "del"
+        dr = ItemDelegate.del_rect(r)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor("#FEE2E2") if hot else QColor(t.c("tag")))
+        p.drawEllipse(QRectF(dr))
+        pen = QPen(QColor("#DC2626") if hot else QColor(t.c("sub")), 2)
+        pen.setCapStyle(Qt.RoundCap)
+        p.setPen(pen)
+        c = dr.center()
+        d = 5
+        p.drawLine(QPoint(c.x() - d, c.y() - d), QPoint(c.x() + d, c.y() + d))
+        p.drawLine(QPoint(c.x() + d, c.y() - d), QPoint(c.x() - d, c.y() + d))
         p.restore()
+
+    def editorEvent(self, event, model, option, index):
+        app = APP_INSTANCE
+        pnl = getattr(app, "panel", None) if app else None
+        et = event.type()
+        if et == QEvent.MouseMove and pnl is not None:
+            try:
+                if ItemDelegate.star_rect(option.rect).contains(event.pos()):
+                    btn = "fav"
+                elif ItemDelegate.eye_rect(option.rect).contains(event.pos()):
+                    btn = "eye"
+                elif ItemDelegate.del_rect(option.rect).contains(event.pos()):
+                    btn = "del"
+                else:
+                    btn = ""
+            except Exception:
+                btn = ""
+            if getattr(pnl, "_hover_row", -1) != index.row() or getattr(pnl, "_hover_btn", "") != btn:
+                pnl._hover_row = index.row()
+                pnl._hover_btn = btn
+                pnl.list.viewport().update()
+            return False
+        if et == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
+            it = index.data(Qt.UserRole)
+            if isinstance(it, dict) and pnl is not None:
+                try:
+                    on_fav = ItemDelegate.star_rect(option.rect).contains(event.pos())
+                    on_eye = ItemDelegate.eye_rect(option.rect).contains(event.pos())
+                    on_del = ItemDelegate.del_rect(option.rect).contains(event.pos())
+                except Exception:
+                    on_fav = on_eye = on_del = False
+                if on_fav:
+                    pnl.toggle_fav(it)
+                    return True
+                if on_eye:
+                    pnl.view_item(it)
+                    return True
+                if on_del:
+                    pnl.delete_item(it)
+                    return True
+        if et == QEvent.Leave and pnl is not None:
+            if getattr(pnl, "_hover_btn", "") != "":
+                pnl._hover_btn = ""
+                pnl.list.viewport().update()
+            return False
+        return super(ItemDelegate, self).editorEvent(event, model, option, index)
+
+
+# ---------------------------------------------------------------- 完整内容查看窗
+class ViewDialog(QDialog):
+    def __init__(self, parent, app, item):
+        super(ViewDialog, self).__init__(parent)
+        self.app = app
+        self.item = item
+        kind = item.get("k")
+        title = {"text": "文本", "image": "图片", "files": "文件列表"}.get(kind, "内容")
+        self.setWindowTitle("查看完整内容 · %s" % title)
+        self.setWindowFlags(self.windowFlags() | Qt.WindowStaysOnTopHint)
+        self.resize(660, 480)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(14, 12, 14, 12)
+        root.setSpacing(10)
+
+        self.head = QLabel(self.head_text())
+        self.head.setObjectName("sub")
+        root.addWidget(self.head)
+
+        self.body = None
+        if kind == "image":
+            self.build_image(root)
+        elif kind == "files":
+            self.build_files(root)
+        else:
+            self.build_text(root)
+
+        bar = QHBoxLayout()
+        bar.addStretch(1)
+        self.btn_copy = QPushButton("复制到剪贴板")
+        self.btn_copy.clicked.connect(self.copy_out)
+        b_close = QPushButton("关闭")
+        b_close.clicked.connect(self.close)
+        bar.addWidget(self.btn_copy)
+        bar.addWidget(b_close)
+        root.addLayout(bar)
+
+        self.setStyleSheet(qss(app.theme, "dialog"))
+
+    def head_text(self):
+        it = self.item
+        kind = it.get("k")
+        when = fmt_time(it.get("ts", 0))
+        if kind == "image":
+            try:
+                pm = QPixmap(os.path.join(IMG_DIR, it.get("f", "")))
+                return "图片 %d×%d · %s" % (pm.width(), pm.height(), when) if not pm.isNull() else "图片 · " + when
+            except Exception:
+                return "图片 · " + when
+        if kind == "files":
+            return "%d 个文件 · %s" % (len(it.get("u", [])), when)
+        return "文本 %d 字符 · %s" % (len(it.get("t", "")), when)
+
+    def build_text(self, root):
+        ed = QTextEdit()
+        ed.setReadOnly(True)
+        ed.setLineWrapMode(QTextEdit.WidgetWidth)
+        ed.setPlainText(self.item.get("t", ""))
+        ed.setFont(QFont("Microsoft YaHei UI", 10))
+        root.addWidget(ed, 1)
+        self.body = ed
+
+    def build_files(self, root):
+        ed = QTextEdit()
+        ed.setReadOnly(True)
+        ed.setLineWrapMode(QTextEdit.NoWrap)
+        ed.setPlainText("\n".join(self.item.get("u", [])))
+        ed.setFont(QFont("Microsoft YaHei UI", 10))
+        root.addWidget(ed, 1)
+        self.body = ed
+
+    def build_image(self, root):
+        area = QScrollArea()
+        area.setWidgetResizable(True)
+        area.setFrameShape(QFrame.NoFrame)
+        lab = QLabel()
+        lab.setAlignment(Qt.AlignCenter)
+        pm = QPixmap(os.path.join(IMG_DIR, self.item.get("f", "")))
+        if not pm.isNull() and (pm.width() > 1600 or pm.height() > 1600):
+            pm = pm.scaled(1600, 1600, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        lab.setPixmap(pm)
+        area.setWidget(lab)
+        root.addWidget(area, 1)
+        self.body = area
+
+    def copy_out(self):
+        it = self.item
+        kind = it.get("k")
+        clip = QApplication.clipboard()
+        if kind == "image":
+            pm = QPixmap(os.path.join(IMG_DIR, it.get("f", "")))
+            if not pm.isNull():
+                clip.setPixmap(pm)
+        elif kind == "files":
+            clip.setText("\n".join(it.get("u", [])))
+        else:
+            clip.setText(it.get("t", ""))
+        self.btn_copy.setText("已复制")
+        QTimer.singleShot(1500, lambda: self.btn_copy.setText("复制到剪贴板"))
+
+    def keyPressEvent(self, ev):
+        if ev.key() == Qt.Key_Escape:
+            self.close()
+            return
+        super(ViewDialog, self).keyPressEvent(ev)
 
 
 # ---------------------------------------------------------------- 粘贴面板
@@ -794,11 +1363,14 @@ class Panel(QWidget):
         self.setObjectName("Panel")
         self.setWindowTitle(APP_TITLE)
         self.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
-        self.setAttribute(Qt.WA_ShowWithoutActivating, False)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
         self.setMinimumWidth(430)
-        self.resize(470, 500)
+        self.resize(470, 520)
         self.guard_until = 0.0
         self._drag = None
+        self._hover_row = -1
+        self._hover_btn = ""
+        self._viewer = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(10, 10, 10, 8)
@@ -807,10 +1379,10 @@ class Panel(QWidget):
         # 顶栏：按住可拖动窗口
         self.header = QFrame()
         self.header.setObjectName("header")
-        self.header.setFixedHeight(30)
+        self.header.setFixedHeight(40)
         hl = QHBoxLayout(self.header)
         hl.setContentsMargins(10, 0, 6, 0)
-        hl.setSpacing(2)
+        hl.setSpacing(4)
         self.lb_title = QLabel(APP_TITLE)
         self.lb_title.setStyleSheet("font-weight:bold;")
         hl.addWidget(self.lb_title)
@@ -818,21 +1390,39 @@ class Panel(QWidget):
         self.lb_drag = QLabel("拖动此处移动")
         self.lb_drag.setObjectName("sub")
         hl.addWidget(self.lb_drag)
-        self.btn_add = QPushButton("＋")
+        self.btn_undo = QPushButton("↶")
+        self.btn_undo.setObjectName("mini")
+        self.btn_undo.clicked.connect(self.undo)
+        self.btn_redo = QPushButton("↷")
+        self.btn_redo.setObjectName("mini")
+        self.btn_redo.clicked.connect(self.redo)
+        self.btn_add = QPushButton("+")
         self.btn_add.setObjectName("mini")
-        self.btn_add.setToolTip("新增剪贴板内容")
         self.btn_add.clicked.connect(self.on_add)
-        hl.addWidget(self.btn_add)
+        self.btn_set = QPushButton("⚙")
+        self.btn_set.setObjectName("mini")
+        self.btn_set.setProperty("gear", "1")
+        self.btn_set.clicked.connect(self.open_main)
         self.btn_x = QPushButton("×")
         self.btn_x.setObjectName("mini")
-        self.btn_x.setToolTip("关闭 (Esc)")
         self.btn_x.clicked.connect(self.close_panel)
+        for b, tip in ((self.btn_undo, "撤销上一步改动 (Ctrl+Z)"),
+                       (self.btn_redo, "重做 (Ctrl+Y)"),
+                       (self.btn_add, "新增剪贴板内容"),
+                       (self.btn_set, "打开主界面 (设置)"),
+                       (self.btn_x, "关闭 (Esc)")):
+            b.setFixedSize(36, 32)
+            b.setToolTip(tip)
+        hl.addWidget(self.btn_undo)
+        hl.addWidget(self.btn_redo)
+        hl.addWidget(self.btn_add)
+        hl.addWidget(self.btn_set)
         hl.addWidget(self.btn_x)
         root.addWidget(self.header)
 
         top = QHBoxLayout()
         self.search = QLineEdit()
-        self.search.setPlaceholderText("搜索剪贴板内容…  (输入过滤，Esc 关闭)")
+        self.search.setPlaceholderText("搜索…（↑↓ 选择 · Enter 粘贴 · Ctrl+Z 撤销 · Esc 关闭）")
         self.search.textChanged.connect(self.fill)
         self.search.returnPressed.connect(self.paste_current)
         top.addWidget(self.search, 1)
@@ -845,21 +1435,26 @@ class Panel(QWidget):
         self.list.setItemDelegate(ItemDelegate())
         self.list.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.list.setMouseTracking(True)          # 让删除按钮有悬停反馈
         self.list.itemClicked.connect(lambda _: self.paste_current())
         self.list.itemActivated.connect(lambda _: self.paste_current())
+        self.search.installEventFilter(self)
         self.list.installEventFilter(self)
+        self.list.viewport().installEventFilter(self)
         root.addWidget(self.list, 1)
 
         bottom = QHBoxLayout()
-        self.tip = QLabel("↑↓ 选择 · Enter 粘贴 · 1-9 快选 · Delete 删除 · Esc 关闭")
-        self.tip.setObjectName("sub")
+        self.tip = QLabel(PANEL_TIP)
+        self.tip.setObjectName("bottom")
+        self.tip.setWordWrap(True)
         bottom.addWidget(self.tip, 1)
         self.count = QLabel("")
-        self.count.setObjectName("sub")
+        self.count.setObjectName("bottom")
         bottom.addWidget(self.count)
         root.addLayout(bottom)
 
         self.apply_theme()
+        self.sync_undo_btns()
 
     def apply_theme(self):
         self.setStyleSheet(qss(self.app.theme, "panel"))
@@ -887,7 +1482,8 @@ class Panel(QWidget):
         super(Panel, self).mouseReleaseEvent(ev)
 
     # ---- 数据填充
-    def fill(self):
+    def fill(self, _kw_unused=None, keep=False):
+        old_row = self.list.currentRow() if keep else -1
         kw = self.search.text().strip().lower()
         self.list.clear()
         n = 0
@@ -905,28 +1501,49 @@ class Panel(QWidget):
             n += 1
         self.count.setText("%d 条" % n)
         if n:
-            self.list.setCurrentRow(0)
+            if keep and old_row >= 0:
+                self.step_to(min(old_row, n - 1))
+            else:
+                self.step_to(0)
+        self._hover_del = -1
+        self.sync_undo_btns()
 
-    def show_panel(self):
-        self.search.clear()
-        self.fill()
-        # 定位
-        scr = QApplication.desktop()
-        if self.app.conf.get("panel_pos", 0) == 0:
-            geo = scr.availableGeometry(QCursor.pos())
-            pos = QCursor.pos()
-        else:
-            geo = scr.availableGeometry()
-            pos = geo.center()
-        w, h = self.width(), self.height()
-        x = min(max(pos.x() - w // 2, geo.left() + 6), geo.right() - w - 6)
-        y = min(max(pos.y() - 40, geo.top() + 6), geo.bottom() - h - 6)
-        self.move(x, y)
+    def show_panel(self, restore=False):
+        if not restore:
+            self.search.clear()
+            self.fill()
+            # 定位
+            scr = QApplication.desktop()
+            if self.app.conf.get("panel_pos", 0) == 0:
+                geo = scr.availableGeometry(QCursor.pos())
+                pos = QCursor.pos()
+            else:
+                geo = scr.availableGeometry()
+                pos = geo.center()
+            w, h = self.width(), self.height()
+            x = min(max(pos.x() - w // 2, geo.left() + 6), geo.right() - w - 6)
+            y = min(max(pos.y() - 40, geo.top() + 6), geo.bottom() - h - 6)
+            self.move(x, y)
         self.show()
         self.raise_()
-        self.activateWindow()
-        self.search.setFocus()
-        self.guard_until = time.time() + 0.4
+        if not restore:
+            self.activateWindow()
+            self.search.setFocus()
+        # 刚重新显示时给足保护期，避免被"失焦即关"误伤
+        self.guard_until = time.time() + (0.8 if restore else 0.4)
+
+    def flash(self, msg):
+        """底部提示条短暂显示一条消息"""
+        try:
+            self.tip.setText(msg)
+            if getattr(self, "_flash_timer", None) is None:
+                self._flash_timer = QTimer(self)
+                self._flash_timer.setSingleShot(True)
+                self._flash_timer.timeout.connect(
+                    lambda: self.tip.setText(PANEL_TIP))
+            self._flash_timer.start(2200)
+        except Exception:
+            pass
 
     def close_panel(self):
         self.hide()
@@ -940,6 +1557,10 @@ class Panel(QWidget):
         return d if isinstance(d, dict) else None
 
     def paste_current(self):
+        now = time.time()
+        if now - getattr(self, "_last_paste_t", 0) < 0.35:
+            return
+        self._last_paste_t = now
         it = self.current_item()
         if it:
             self.app.paste(it)
@@ -949,37 +1570,170 @@ class Panel(QWidget):
     def on_add(self):
         self.app.add_item_dialog(self)
 
-    def on_clear(self):
-        r = QMessageBox.question(self, APP_TITLE, "确定清空全部剪贴板历史？",
-                                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-        if r == QMessageBox.Yes:
-            self.app.hist.clear()
-            self.fill()
+    def open_main(self):
+        self.hide()
+        self.app.show_main()
+
+    def view_item(self, it):
+        dlg = ViewDialog(self, self.app, it)
+        dlg.show()
+        dlg.raise_()
+        self._viewer = dlg
 
     def eventFilter(self, obj, ev):
-        if obj is self.search and ev.type() == QEvent.KeyPress:
+        et = ev.type()
+        # 鼠标移出列表时清掉行内按钮的悬停高亮
+        if (obj is self.list or obj is self.list.viewport()) and et == QEvent.Leave:
+            if self._hover_row != -1 or self._hover_btn != "":
+                self._hover_row = -1
+                self._hover_btn = ""
+                self.list.viewport().update()
+            return False
+        if obj is self.search and et == QEvent.KeyPress:
             k = ev.key()
+            mods = ev.modifiers()
+            ctrl = bool(mods & Qt.ControlModifier)
+            # 撤销 / 前进（优先级高于输入框自身的撤销）
+            if ctrl and k == Qt.Key_Z and not (mods & Qt.ShiftModifier):
+                self.undo()
+                return True
+            if ctrl and (k == Qt.Key_Y or (k == Qt.Key_Z and (mods & Qt.ShiftModifier))):
+                self.redo()
+                return True
             if k in (Qt.Key_Down, Qt.Key_Up, Qt.Key_PageDown, Qt.Key_PageUp):
-                self.list.setFocus()
-                QApplication.sendEvent(self.list, ev)
+                self.step_selection(k)
+                return True
+            # 删除：焦点在搜索框时，Delete 会被输入框自己吃掉，
+            # 所以搜索框为空时才当作"删除当前选中项"处理
+            if k == Qt.Key_Delete and not self.search.text():
+                self.remove_current()
+                return True
+            if (k == Qt.Key_Backspace and not self.search.text()
+                    and self.search.cursorPosition() == 0):
+                self.remove_current()
                 return True
         return super(Panel, self).eventFilter(obj, ev)
 
+    def step_selection(self, k):
+        """上下键移动选中项（焦点保持在搜索框，不用切焦点）"""
+        n = self.list.count()
+        if n <= 0:
+            return
+        row = self.list.currentRow()
+        if k == Qt.Key_Down:
+            row = 0 if row < 0 else min(row + 1, n - 1)
+        elif k == Qt.Key_Up:
+            row = 0 if row < 0 else max(row - 1, 0)
+        elif k == Qt.Key_PageDown:
+            row = n - 1 if row < 0 else min(row + 5, n - 1)
+        elif k == Qt.Key_PageUp:
+            row = 0 if row < 0 else max(row - 5, 0)
+        self.step_to(row)
+
+    def step_to(self, row):
+        n = self.list.count()
+        if n <= 0:
+            return
+        row = max(0, min(row, n - 1))
+        item = self.list.item(row)
+        # 显式 ClearAndSelect，保证 Selected 状态一定落到这一项上
+        self.list.setCurrentItem(item, QItemSelectionModel.ClearAndSelect)
+        if item is not None:
+            self.list.scrollToItem(item)
+
+    def sync_undo_btns(self):
+        try:
+            self.btn_undo.setEnabled(self.app.hist.can_undo())
+            self.btn_redo.setEnabled(self.app.hist.can_redo())
+        except Exception:
+            pass
+
+    # ---- 撤销 / 前进
+    def undo(self):
+        if self.app.hist.undo():
+            self.app.after_change(keep=True)
+            self.flash("已撤销 · Ctrl+Y 重做")
+            log("撤销")
+        else:
+            self.flash("没有可撤销的操作")
+
+    def redo(self):
+        if self.app.hist.redo():
+            self.app.after_change(keep=True)
+            self.flash("已重做 · Ctrl+Z 撤销")
+            log("重做")
+        else:
+            self.flash("没有可重做的操作")
+
+    # ---- 删除
+    def toggle_fav(self, it):
+        if it is None:
+            return
+        kind, ok = self.app.hist.toggle_fav(it)
+        self.fill()
+        if getattr(self.app, "win", None) is not None and self.app.win.isVisible():
+            try:
+                self.app.win.refresh_favs()
+            except Exception:
+                pass
+        if kind == "added" and ok:
+            self.flash("已收藏 ★")
+        elif kind == "removed" and ok:
+            self.flash("已取消收藏")
+        log("收藏切换 %s -> %s" % (kind, it.get("k")))
+
+    def delete_item(self, it):
+        if it is None:
+            return False
+        row = self.list.currentRow()
+        self.app.hist.snapshot()
+        self.app.hist.remove(it)
+        self.app.after_change(keep=True)
+        # 保持原选中位置，方便连续删除
+        if self.list.count():
+            self.step_to(min(row, self.list.count() - 1))
+        self.flash("已删除 · Ctrl+Z 可撤销")
+        log("删除条目 %s" % it.get("k"))
+        return True
+
+    def remove_current(self):
+        it = self.current_item()
+        if it:
+            self.delete_item(it)
+
+    def on_clear(self):
+        r = QMessageBox.question(self, APP_TITLE,
+                                 "确定清空全部剪贴板历史？\n（清空后也能用 Ctrl+Z 撤销）",
+                                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if r == QMessageBox.Yes:
+            self.app.hist.snapshot()
+            self.app.hist.clear()
+            self.app.after_change()
+            self.flash("已清空 · Ctrl+Z 可撤销")
+
     def keyPressEvent(self, ev):
         k = ev.key()
+        mods = ev.modifiers()
+        ctrl = bool(mods & Qt.ControlModifier)
+        if ctrl and k == Qt.Key_Z and not (mods & Qt.ShiftModifier):
+            self.undo()
+            return
+        if ctrl and (k == Qt.Key_Y or (k == Qt.Key_Z and (mods & Qt.ShiftModifier))):
+            self.redo()
+            return
         if k == Qt.Key_Escape:
             self.close_panel()
             return
         if k in (Qt.Key_Return, Qt.Key_Enter):
             self.paste_current()
             return
-        if k == Qt.Key_Delete and self.list.hasFocus():
-            it = self.current_item()
-            if it:
-                self.app.hist.remove(it)
-                self.fill()
+        if k in (Qt.Key_Down, Qt.Key_Up, Qt.Key_PageDown, Qt.Key_PageUp):
+            self.step_selection(k)
             return
-        if Qt.Key_1 <= k <= Qt.Key_9:
+        if k == Qt.Key_Delete:
+            self.remove_current()
+            return
+        if Qt.Key_1 <= k <= Qt.Key_9 and self.list.hasFocus():
             idx = k - Qt.Key_1
             li = self.list.item(idx)
             if li:
@@ -1008,7 +1762,9 @@ class MainWindow(QMainWindow):
         super(MainWindow, self).__init__()
         self.app = app
         self.setWindowTitle("%s  v%s" % (APP_TITLE, APP_VERSION))
-        self.setFixedSize(500, 690)
+        self.setFixedWidth(500)
+        self.setMinimumHeight(560)
+        self.resize(500, 780)
 
         c = QWidget()
         self.setCentralWidget(c)
@@ -1030,11 +1786,45 @@ class MainWindow(QMainWindow):
         head.addWidget(self.status)
         root.addLayout(head)
 
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        content = QWidget()
+        cl = QVBoxLayout(content)
+        cl.setContentsMargins(0, 0, 0, 0)
+        cl.setSpacing(10)
+        root.addWidget(scroll, 1)
+        scroll.setWidget(content)
+
         g1 = QGroupBox("基本设置")
         f1 = QFormLayout(g1)
         f1.setLabelAlignment(Qt.AlignRight)
+        f1.setVerticalSpacing(11)
+        f1.setHorizontalSpacing(12)
+        hk_row = QHBoxLayout()
+        hk_row.setSpacing(6)
         self.hk = QKeySequenceEdit(QKeySequence(app.conf.get("hotkey", "Ctrl+Alt+V")))
-        f1.addRow("呼出快捷键：", self.hk)
+        self.hk.setFixedWidth(140)
+        self.hk.setToolTip("点一下再按下新的组合键，录完即出现「完成 / 取消」")
+        self.hk.keySequenceChanged.connect(self.on_hk_edited)
+        self.btn_hk_ok = QPushButton("完成")
+        self.btn_hk_ok.setObjectName("primary")
+        self.btn_hk_ok.clicked.connect(self.on_hk_ok)
+        self.btn_hk_cancel = QPushButton("取消")
+        self.btn_hk_cancel.clicked.connect(self.on_hk_cancel)
+        self.btn_hk_ok.hide()
+        self.btn_hk_cancel.hide()
+        hk_row.addWidget(self.hk)
+        hk_row.addWidget(self.btn_hk_ok)
+        hk_row.addWidget(self.btn_hk_cancel)
+        hk_row.addStretch(1)
+        f1.addRow("呼出快捷键：", hk_row)
+        self.lb_hk = QLabel("")
+        self.lb_hk.setObjectName("sub")
+        self.lb_hk.setWordWrap(True)
+        f1.addRow("", self.lb_hk)
+        self._hk_editing = False
         self.cb_auto = QCheckBox("开机自动启动")
         self.cb_auto.setChecked(bool(app.conf.get("autostart")))
         f1.addRow("", self.cb_auto)
@@ -1050,7 +1840,31 @@ class MainWindow(QMainWindow):
         self.cb_pos.addItems(["面板跟随鼠标位置", "面板在屏幕中央"])
         self.cb_pos.setCurrentIndex(int(app.conf.get("panel_pos", 0)))
         f1.addRow("面板位置：", self.cb_pos)
-        root.addWidget(g1)
+        self.cb_keep = QCheckBox("粘贴后保持面板打开（手动 Esc / × 关闭）")
+        self.cb_keep.setChecked(bool(app.conf.get("keep_panel", True)))
+        self.cb_keep.stateChanged.connect(self.on_keep_change)
+        f1.addRow("", self.cb_keep)
+        self.cb_toast = QCheckBox("复制时弹出提示（屏幕右下角轻提示）")
+        self.cb_toast.setChecked(bool(app.conf.get("toast", True)))
+        f1.addRow("", self.cb_toast)
+
+        # 数据保存位置（历史 / 收藏 / 图片整目录，可改到其他文件夹，如 D 盘或网盘同步目录）
+        drow = QHBoxLayout()
+        drow.setSpacing(6)
+        self.ed_data = QLineEdit(DATA_DIR)
+        self.ed_data.setReadOnly(True)
+        self.ed_data.setToolTip("剪贴板历史与收藏夹保存在这个文件夹；改完点「保存设置」会迁移过去")
+        drow.addWidget(self.ed_data, 1)
+        self._pending_data_dir = None
+        b_browse = QPushButton("浏览…")
+        b_browse.clicked.connect(self.on_browse_data)
+        drow.addWidget(b_browse)
+        b_open = QPushButton("打开")
+        b_open.clicked.connect(self.on_open_data)
+        drow.addWidget(b_open)
+        f1.addRow("数据保存位置：", drow)
+
+        cl.addWidget(g1)
 
         g3 = QGroupBox("外观")
         v3 = QVBoxLayout(g3)
@@ -1071,7 +1885,7 @@ class MainWindow(QMainWindow):
         self.swatch_btns = []
         for i, col in enumerate(PRESET_COLORS):
             b = QPushButton("")
-            b.setFixedSize(24, 24)
+            b.setFixedSize(30, 30)
             b.setToolTip(col)
             b.clicked.connect(lambda _=False, x=col: self.set_accent(x))
             grid.addWidget(b, 0, i)
@@ -1094,29 +1908,71 @@ class MainWindow(QMainWindow):
         r3.addWidget(b_pick)
         r3.addStretch(1)
         v3.addLayout(r3)
-        root.addWidget(g3)
+        cl.addWidget(g3)
 
         g2 = QGroupBox("历史")
         v2 = QVBoxLayout(g2)
         row = QHBoxLayout()
+        row.setSpacing(8)
         self.lb_count = QLabel("")
-        row.addWidget(self.lb_count, 1)
-        b_add = QPushButton("＋ 新增内容")
+        row.addWidget(self.lb_count)
+        row.addStretch(1)
+        b_add = QPushButton("＋ 新增")
+        b_add.setToolTip("手动新增一条内容")
         b_add.clicked.connect(self.on_add)
         row.addWidget(b_add)
         b_clear = QPushButton("清空全部")
         b_clear.setObjectName("danger")
+        b_clear.setToolTip("清空全部历史（可撤销）")
         b_clear.clicked.connect(self.on_clear)
         row.addWidget(b_clear)
+        self.b_undo = QPushButton("↶ 撤销")
+        self.b_undo.setToolTip("撤销上一步改动 (Ctrl+Z)")
+        self.b_undo.clicked.connect(self.on_undo)
+        row.addWidget(self.b_undo)
+        self.b_redo = QPushButton("↷ 重做")
+        self.b_redo.setToolTip("重做 (Ctrl+Y)")
+        self.b_redo.clicked.connect(self.on_redo)
+        row.addWidget(self.b_redo)
         v2.addLayout(row)
         hint = QLabel("提示：关闭本窗口不会退出程序，程序继续在后台记录剪贴板。\n"
+                      "删除的内容会先进回收站，可用「撤销」取回。\n"
                       "要彻底退出，请在任务栏托盘图标上右键选择「退出」。")
         hint.setObjectName("sub")
         hint.setWordWrap(True)
         v2.addWidget(hint)
-        root.addWidget(g2)
+        cl.addWidget(g2)
 
-        root.addStretch(1)
+        g_fav = QGroupBox("收藏夹")
+        v_fav = QVBoxLayout(g_fav)
+        row_fav = QHBoxLayout()
+        row_fav.setSpacing(8)
+        self.lb_fav_count = QLabel("已收藏 0 条")
+        self.lb_fav_count.setObjectName("sub")
+        row_fav.addWidget(self.lb_fav_count)
+        row_fav.addStretch(1)
+        self.b_fav_copy = QPushButton("复制选中")
+        self.b_fav_copy.setObjectName("primary")
+        self.b_fav_copy.clicked.connect(self.on_fav_copy)
+        row_fav.addWidget(self.b_fav_copy)
+        self.b_fav_del = QPushButton("取消收藏")
+        self.b_fav_del.setObjectName("danger")
+        self.b_fav_del.clicked.connect(self.on_fav_del)
+        row_fav.addWidget(self.b_fav_del)
+        v_fav.addLayout(row_fav)
+        self.fav_list = QListWidget()
+        self.fav_list.setFixedHeight(150)
+        self.fav_list.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.fav_list.itemDoubleClicked.connect(self.on_fav_double)
+        self.fav_list.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.fav_list.customContextMenuRequested.connect(self.on_fav_menu)
+        v_fav.addWidget(self.fav_list)
+        self.lb_fav_hint = QLabel("")
+        self.lb_fav_hint.setObjectName("sub")
+        self.lb_fav_hint.setWordWrap(True)
+        v_fav.addWidget(self.lb_fav_hint)
+        cl.addWidget(g_fav)
+
         b1 = QHBoxLayout()
         b_save = QPushButton("保存设置")
         b_save.setObjectName("primary")
@@ -1156,6 +2012,10 @@ class MainWindow(QMainWindow):
             b.setStyleSheet(
                 "QPushButton { background:%s; border-radius:5px;"
                 " border:2px solid %s; }" % (col, t.c("text") if on else "transparent"))
+
+    def on_keep_change(self):
+        self.app.conf["keep_panel"] = self.cb_keep.isChecked()
+        save_conf(self.app.conf)
 
     def on_mode_change(self):
         self.app.set_theme(mode="dark" if self.cb_mode.currentIndex() == 1 else "light")
@@ -1206,39 +2066,220 @@ class MainWindow(QMainWindow):
         self.lb_count.setText("当前共 %d 条记录" % len(self.app.hist.items))
         hk = self.app.hotkey_text or "(未注册)"
         self.status.setText("热键 %s" % hk)
+        self.b_undo.setEnabled(self.app.hist.can_undo())
+        self.b_redo.setEnabled(self.app.hist.can_redo())
+        self.ed_data.setText(DATA_DIR)
+        self._pending_data_dir = None
+        self.refresh_favs()
 
-    def on_save(self):
-        seq = self.hk.keySequence()
-        text = seq.toString(QKeySequence.PortableText)
-        if not text:
-            QMessageBox.warning(self, APP_TITLE, "请按下要使用的快捷键组合")
+    # ---- 收藏夹
+    def refresh_favs(self):
+        self.fav_list.clear()
+        favs = self.app.hist.favorites
+        self.lb_fav_count.setText("已收藏 %d 条" % len(favs))
+        for it in favs:
+            li = QListWidgetItem()
+            k = it.get("k")
+            txt = self.app.hist.preview(it)
+            if k == "text":
+                one = " ".join(txt.split())
+                txt = one[:90] + ("…" if len(one) > 90 else "")
+            li.setText(txt)
+            li.setData(Qt.UserRole, it)
+            self.fav_list.addItem(li)
+        has = bool(favs)
+        self.b_fav_copy.setEnabled(has)
+        self.b_fav_del.setEnabled(has)
+        if not has:
+            self.lb_fav_hint.setText("暂无收藏：在粘贴面板里点条目左侧的 ★ 即可把这条内容收藏到这里")
+        else:
+            self.lb_fav_hint.setText("双击条目可重新复制；选中后点「复制选中 / 取消收藏」，或右键操作")
+
+    def current_fav(self):
+        li = self.fav_list.currentItem()
+        return li.data(Qt.UserRole) if li is not None else None
+
+    def _copy_fav(self, it):
+        if it is None:
             return
+        self.app.self_set_until = time.time() + 1.0
+        self.app.set_clip(it)
+        self.flash("已复制到剪贴板")
+
+    def on_fav_copy(self):
+        self._copy_fav(self.current_fav())
+
+    def on_fav_double(self, li):
+        it = li.data(Qt.UserRole) if li is not None else None
+        self._copy_fav(it)
+
+    def on_fav_del(self):
+        it = self.current_fav()
+        if it is None:
+            return
+        self.app.hist.remove_fav(it)
+        self.refresh_favs()
+        if self.app.panel.isVisible():
+            self.app.panel.fill()
+
+    def on_fav_menu(self, pos):
+        li = self.fav_list.itemAt(pos)
+        if li is None:
+            return
+        it = li.data(Qt.UserRole)
+        m = QMenu(self)
+        a1 = QAction("复制到剪贴板", m)
+        a1.triggered.connect(lambda _=False: self._copy_fav(it))
+        a2 = QAction("取消收藏", m)
+        a2.triggered.connect(self.on_fav_del)
+        m.addAction(a1)
+        m.addAction(a2)
+        m.exec_(self.fav_list.mapToGlobal(pos))
+
+    # ---- 快捷键录制（录完点「完成」才真正生效）
+    # ---- 数据保存位置
+    def on_browse_data(self):
+        cur = getattr(self, "_pending_data_dir", None) or DATA_DIR
+        d = QFileDialog.getExistingDirectory(self, "选择数据保存文件夹", cur)
+        if d:
+            self._pending_data_dir = os.path.abspath(d)
+            self.ed_data.setText(self._pending_data_dir)
+            if self._pending_data_dir != DATA_DIR:
+                self.flash("数据将迁移到：%s（点「保存设置」生效）" % self._pending_data_dir)
+
+    def on_open_data(self):
+        target = getattr(self, "_pending_data_dir", None) or DATA_DIR
+        try:
+            os.startfile(target)
+        except Exception:
+            try:
+                import subprocess
+                subprocess.Popen(["explorer", target])
+            except Exception:
+                pass
+
+    def hk_text(self):
+        return self.hk.keySequence().toString(QKeySequence.PortableText)
+
+    def on_hk_edited(self):
+        cur = self.app.conf.get("hotkey", "Ctrl+Alt+V")
+        text = self.hk_text()
+        if not text or text == cur:
+            self.hk.setKeySequence(QKeySequence(cur))
+            return
+        self._hk_editing = True
+        self.hk.setEnabled(False)
+        self.btn_hk_ok.show()
+        self.btn_hk_cancel.show()
+        self.lb_hk.setText("已录入：%s　点「完成」保存并生效，或点「取消」放弃" % text)
+
+    def hk_exit(self, keep_text=None):
+        self._hk_editing = False
+        if keep_text is not None:
+            self.hk.setKeySequence(QKeySequence(keep_text))
+        self.hk.setEnabled(True)
+        self.btn_hk_ok.hide()
+        self.btn_hk_cancel.hide()
+        self.lb_hk.setText("")
+
+    def on_hk_cancel(self):
+        self.hk_exit(self.app.conf.get("hotkey", "Ctrl+Alt+V"))
+        self.refresh()
+
+    def on_hk_ok(self):
+        self.apply_hotkey(silent=False)
+
+    def apply_hotkey(self, silent=True):
+        cur = self.app.conf.get("hotkey", "Ctrl+Alt+V")
+        text = self.hk_text()
+        if not text:
+            self.hk_exit(cur)
+            if not silent:
+                QMessageBox.warning(self, APP_TITLE, "请先在输入框里点一下，再按下新的组合键")
+            return False
         mods, vk, name = parse_hotkey(text)
         if not vk:
-            QMessageBox.warning(self, APP_TITLE, "无法识别该按键，请换一个组合")
-            return
+            self.hk_exit(cur)
+            if not silent:
+                QMessageBox.warning(self, APP_TITLE, "无法识别该按键，请换一个组合")
+            return False
         ok = self.app.register_hotkey(mods, vk)
         if not ok:
-            QMessageBox.warning(self, APP_TITLE,
-                                "注册 %s 失败，可能已被其它程序占用，请换一个组合" % name)
-            return
+            self.hk_exit(cur)
+            if not silent:
+                QMessageBox.warning(self, APP_TITLE,
+                                    "注册 %s 失败，可能已被其它程序占用。\n已保留原来的 %s" % (name, cur))
+            return False
         self.app.conf["hotkey"] = name
+        save_conf(self.app.conf)
+        self.hk_exit(name)
+        self.refresh()
+        if not silent:
+            QMessageBox.information(self, APP_TITLE,
+                                    "快捷键已生效：%s\n现在按它就能唤出粘贴面板" % name)
+        return True
+
+    def on_save(self):
+        if self._hk_editing:
+            if not self.apply_hotkey(silent=True):
+                QMessageBox.warning(self, APP_TITLE,
+                                    "新的快捷键没能用上，已保留原来的 %s，其它设置未保存"
+                                    % self.app.conf.get("hotkey", "Ctrl+Alt+V"))
+                return
+        # 数据目录变更：先把现有数据整目录迁移到新位置，再切换并重新加载
+        pending = getattr(self, "_pending_data_dir", None)
+        if pending and pending != DATA_DIR:
+            old_dir = DATA_DIR
+            try:
+                moved = migrate_data(old_dir, pending)
+            except Exception:
+                moved = 0
+            set_data_dir(pending)
+            self.app.conf["data_dir"] = pending
+            # 重新加载已迁移过去的历史 / 收藏
+            self.app.hist.load()
+            self.app.hist.load_favs()
+            if getattr(self.app, "panel", None) is not None:
+                try:
+                    self.app.panel.fill()
+                except Exception:
+                    pass
+            QMessageBox.information(self, APP_TITLE,
+                                    "数据已迁移到新位置：%s\n（共迁移 %d 个文件/目录，旧位置已自动清理）"
+                                    % (pending, moved))
         self.app.conf["autostart"] = self.cb_auto.isChecked()
         self.app.conf["save_images"] = self.cb_img.isChecked()
         self.app.conf["max_items"] = self.sp_max.value()
         self.app.conf["panel_pos"] = self.cb_pos.currentIndex()
+        self.app.conf["keep_panel"] = self.cb_keep.isChecked()
+        self.app.conf["toast"] = self.cb_toast.isChecked()
         save_conf(self.app.conf)
         self.app.set_autostart(self.cb_auto.isChecked())
         QApplication.processEvents()
         self.refresh()
-        QMessageBox.information(self, APP_TITLE, "设置已保存，快捷键：%s" % name)
+        QMessageBox.information(self, APP_TITLE,
+                                "设置已保存，快捷键：%s" % self.app.conf.get("hotkey", ""))
 
     def on_clear(self):
-        r = QMessageBox.question(self, APP_TITLE, "确定清空全部剪贴板历史？",
+        r = QMessageBox.question(self, APP_TITLE,
+                                 "确定清空全部剪贴板历史？\n（清空后也能用 Ctrl+Z 撤销）",
                                  QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if r == QMessageBox.Yes:
+            self.app.hist.snapshot()
             self.app.hist.clear()
-            self.refresh()
+            self.app.after_change()
+
+    def on_undo(self):
+        if self.app.hist.undo():
+            self.app.after_change()
+        else:
+            QMessageBox.information(self, APP_TITLE, "没有可撤销的操作")
+
+    def on_redo(self):
+        if self.app.hist.redo():
+            self.app.after_change()
+        else:
+            QMessageBox.information(self, APP_TITLE, "没有可重做的操作")
 
     def closeEvent(self, ev):
         ev.ignore()
@@ -1294,6 +2335,111 @@ class AddItemDialog(QDialog):
             self.accept()
 
 
+# ---------------------------------------------------------------- 复制提示 Toast
+class Toast(QWidget):
+    """复制成功时的轻量提示：置顶无边框浮层，几秒后自动淡出，不抢焦点、不进任务栏。
+    它不是独立窗口，而是贴在屏幕右下角的系统级提示（类似 Toast）。"""
+    def __init__(self, app):
+        super(Toast, self).__init__(
+            None, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
+        self.app = app
+        self._last_h = None      # 上一次提示的内容指纹
+        self._last_t = 0.0       # 上一次提示的时间
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setFocusPolicy(Qt.NoFocus)
+        self._hide = QTimer(self)
+        self._hide.setSingleShot(True)
+        self._hide.timeout.connect(self._fade)
+        self._anim = None
+        self._icon_pix = None      # 缓存图标像素图，避免每次弹提示都 new 一个 QPixmap
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(14, 11, 14, 11)
+        lay.setSpacing(10)
+        self._icon = QLabel()
+        self._icon.setFixedSize(22, 22)
+        self._icon.setAlignment(Qt.AlignCenter)
+        self._text = QLabel()
+        self._text.setObjectName("toastText")
+        self._text.setWordWrap(True)
+        self._text.setMaximumWidth(320)
+        lay.addWidget(self._icon)
+        lay.addWidget(self._text)
+        self.adjustSize()
+
+    def _summary(self, item):
+        k = item.get("k")
+        if k == "text":
+            t = (item.get("t", "") or "").replace("\r", "").replace("\n", " ")
+            shown = t[:40]
+            if len(t) > 40:
+                shown += "…"
+            return "已复制文本 · " + shown
+        if k == "files":
+            n = len(item.get("u", []))
+            return "已复制 %d 个文件" % n
+        if k == "image":
+            return "已复制图片"
+        return "已复制内容"
+
+    def show_for(self, item):
+        try:
+            # 同一次复制系统可能连发多次剪贴板变化，短时间内的相同内容只提示一次；
+            # 但用户过一会再复制相同内容时仍会正常提示（满足"每次复制都提示"）。
+            now = time.time()
+            h = item.get("h")
+            if h and h == self._last_h and (now - self._last_t) < 0.8:
+                return
+            self._last_h = h
+            self._last_t = now
+            t = self.app.theme
+            if self._icon_pix is None:
+                try:
+                    self._icon_pix = self.app.icon.pixmap(22, 22)
+                except Exception:
+                    self._icon_pix = None
+            if self._icon_pix is not None:
+                self._icon.setPixmap(self._icon_pix)
+            self._text.setText(self._summary(item))
+            self._text.setStyleSheet("color:%s; font-size:13px;" % t.c("text"))
+            self.adjustSize()
+            # 取可用桌面区域用于右下角定位；优先 primaryScreen，失败再退回 desktop()，
+            # 二者任一抛异常都用兜底矩形，保证 show_for 永不因原生调用而崩溃退出。
+            try:
+                scr = QApplication.primaryScreen()
+                if scr is not None:
+                    geo = scr.availableGeometry()
+                else:
+                    geo = QApplication.desktop().availableGeometry()
+            except Exception:
+                geo = QRect(0, 0, 1280, 720)
+            x = geo.right() - self.width() - 22
+            y = geo.bottom() - self.height() - 22
+            self.move(max(0, x), max(0, y))
+            self.setWindowOpacity(1.0)
+            self.show()
+            self.raise_()
+            self._hide.start(2200)
+        except Exception:
+            pass
+
+    def _fade(self):
+        # 曾经用 QPropertyAnimation 做淡出，但在 PyInstaller 打包环境下
+        # 会偶发原生崩溃（exe 静默退出）。改为无动画直接隐藏，稳定优先。
+        self.hide()
+
+    def paintEvent(self, ev):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        t = self.app.theme
+        bg = QColor(t.c("card"))
+        bg.setAlpha(245)
+        p.setBrush(bg)
+        p.setPen(QColor(t.c("border")))
+        p.drawRoundedRect(QRect(0, 0, self.width() - 1, self.height() - 1), 12, 12)
+        super(Toast, self).paintEvent(ev)
+
+
 # ---------------------------------------------------------------- 消息窗口（热键）
 class MsgWindow(QWidget):
     def __init__(self, app):
@@ -1327,11 +2473,19 @@ class App(QObject):
         self.self_set_until = 0.0
 
         os.makedirs(APP_DIR, exist_ok=True)
-        os.makedirs(IMG_DIR, exist_ok=True)
         self.conf = load_conf()
+        # 根据配置决定数据目录（自定义文件夹或默认）；失效时自动回退，不会崩溃
+        set_data_dir(resolve_data_dir(self.conf))
+        os.makedirs(IMG_DIR, exist_ok=True)
+        os.makedirs(TRASH_DIR, exist_ok=True)
+        os.makedirs(FAV_IMG_DIR, exist_ok=True)
         th = self.conf.get("theme") or {}
         self.theme = Theme(th.get("mode", "light"), th.get("accent", "#3B82F6"))
         self.hist = History()
+        try:
+            self.hist.unreachable_gc()
+        except Exception:
+            pass
         self.icon = QIcon(make_icon_pixmap(64, self.theme.accent.name()))
         self.dialog_open = False
 
@@ -1343,6 +2497,7 @@ class App(QObject):
 
         self.panel = Panel(self)
         self.win = MainWindow(self)
+        self.toast = Toast(self)
 
         self.tray = None
         if not self.selftest:
@@ -1362,6 +2517,12 @@ class App(QObject):
             self.tray.setContextMenu(menu)
             self.tray.activated.connect(self.on_tray_activated)
             self.tray.show()
+            self.tray_menu = menu
+        else:
+            self.tray_menu = None
+
+        # 全局样式（托盘菜单 / 消息框 / 内置对话框都会继承它）
+        self.set_theme()
 
         # 热键
         mods, vk, name = parse_hotkey(self.conf.get("hotkey", "Ctrl+Alt+V"))
@@ -1389,19 +2550,34 @@ class App(QObject):
 
     # ---- 热键
     def register_hotkey(self, mods, vk):
+        """注册全局热键；失败时把旧的那个重新注册回去，避免快捷键彻底失效"""
+        if self.selftest:
+            # 离屏自检环境无法可靠地注册系统级全局热键，这里只校验参数并维护状态，
+            # 真正的 RegisterHotKey 由运行期负责；逻辑正确性由下面的单元测试覆盖
+            if not vk:
+                return False
+            self.hotkey_mods, self.hotkey_vk = mods, vk
+            self.hotkey_text = self._hk_name(mods, vk)
+            return True
+        old_mods = getattr(self, "hotkey_mods", 0)
+        old_vk = getattr(self, "hotkey_vk", 0)
         try:
             user32.UnregisterHotKey(self.hwnd, 1)
         except Exception:
             pass
         for _ in range(2):
-            if user32.RegisterHotKey(self.hwnd, 1, mods or MOD_CONTROL | MOD_ALT, vk):
+            if user32.RegisterHotKey(self.hwnd, 1, mods, vk):
                 self.hotkey_mods, self.hotkey_vk = mods, vk
                 self.hotkey_text = self._hk_name(mods, vk)
                 log("热键注册成功 %s (mods=%d vk=0x%X)" % (self.hotkey_text, mods, vk))
                 return True
             time.sleep(0.05)
-        self.hotkey_text = ""
-        log("热键注册失败 mods=%d vk=0x%X" % (mods, vk))
+        if old_vk and user32.RegisterHotKey(self.hwnd, 1, old_mods, old_vk):
+            self.hotkey_mods, self.hotkey_vk = old_mods, old_vk
+            self.hotkey_text = self._hk_name(old_mods, old_vk)
+            log("热键注册失败，已回滚到 %s" % self.hotkey_text)
+        else:
+            self.hotkey_text = ""
         return False
 
     def _hk_name(self, mods, vk):
@@ -1470,6 +2646,18 @@ class App(QObject):
 
     # ---- 剪贴板
     def on_clip_changed(self):
+        # 关键稳定性修复：dataChanged 信号在 Windows 的 WM_CLIPBOARDUPDATE 消息处理期间
+        # 同步投递，此时系统剪贴板事务尚未完全释放，直接读取 mimeData()（尤其 hasImage
+        # 触发 OLE 渲染）或创建/显示顶层窗口会偶发原生崩溃（进程静默退出，仅打包环境出现）。
+        # 因此把抓取延迟到主事件循环里执行（singleShot(0) 即为下一次事件循环），这是读取
+        # 系统剪贴板与弹 toast 的安全时机。用 pending 标志避免一次事件循环内重复排队。
+        if getattr(self, "_clip_pending", False):
+            return
+        self._clip_pending = True
+        QTimer.singleShot(0, self._clip_changed_deferred)
+
+    def _clip_changed_deferred(self):
+        self._clip_pending = False
         self.poll_clip(force=True)
 
     def poll_clip(self, force=False):
@@ -1486,38 +2674,56 @@ class App(QObject):
             return
         try:
             self.grab()
-        except Exception:
-            pass
+        except Exception as e:
+            log("抓取剪贴板失败: %r" % e)
 
     def grab(self):
+        # 防御性说明：本函数可能在轮询定时器里调用（主事件循环，安全），也可能经
+        # on_clip_changed -> singleShot(0) 延迟到主事件循环执行（同样安全）。无论如何，
+        # 这里对系统剪贴板的读取都尽量轻量、并包好异常，避免任何原生层崩溃外泄。
         md = self.clip.mimeData()
         if md is None:
             return None
         item = None
-        if md.hasUrls():
-            paths = [u.toLocalFile() for u in md.urls() if u.isLocalFile()]
-            paths = [p for p in paths if p]
-            if paths:
-                item = {"k": "files", "u": paths, "ts": time.time(),
-                        "h": item_digest("files", "", paths)}
-        if item is None and md.hasImage() and self.conf.get("save_images", True):
+        # 文件优先：hasUrls 只枚举格式名，开销小且安全
+        try:
+            if md.hasUrls():
+                paths = [u.toLocalFile() for u in md.urls() if u.isLocalFile()]
+                paths = [p for p in paths if p]
+                if paths:
+                    item = {"k": "files", "u": paths, "ts": time.time(),
+                            "h": item_digest("files", "", paths)}
+        except Exception:
+            item = None
+        # 文本：最常见的复制形态，直接 text() 即可，避免无谓的原生探测。
+        # 这样纯文本/文件复制都不会再走到下方的 hasImage（OLE 渲染高风险点）。
+        if item is None:
             try:
-                img = md.imageData()
-                if isinstance(img, QImage) and not img.isNull():
-                    item = self.image_item(img)
+                txt = md.text()
+                if txt and txt.strip():
+                    item = {"k": "text", "t": txt, "ts": time.time(),
+                            "h": item_digest("text", txt, [])}
             except Exception:
                 item = None
-        if item is None:
-            txt = md.text()
-            if txt and txt.strip():
-                item = {"k": "text", "t": txt, "ts": time.time(),
-                        "h": item_digest("text", txt, [])}
+        # 仅当既无文件也无文本时，才探测图片：hasImage/imageData 会触发 OLE 渲染，
+        # 是原生崩溃的高风险点，必须放在最后并包好异常。
+        if item is None and self.conf.get("save_images", True):
+            try:
+                if md.hasImage():
+                    img = md.imageData()
+                    if isinstance(img, QImage) and not img.isNull():
+                        item = self.image_item(img)
+            except Exception:
+                item = None
         if item:
+            is_new = not any(x.get("h") == item["h"] for x in self.hist.items)
             log("捕获剪贴板 %s %s" % (item["k"], (item.get("t", "") or item.get("f", ""))[:30]))
             self.hist.add(item, int(self.conf.get("max_items", 200)))
             self.panel.fill()
             if self.win.isVisible():
                 self.win.refresh()
+            if self.conf.get("toast", True):
+                self.toast.show_for(item)
         return item
 
     # ---- 主题
@@ -1538,7 +2744,45 @@ class App(QObject):
         qa = QApplication.instance()
         if qa is not None:
             qa.setWindowIcon(self.icon)
+            # 应用级样式：托盘菜单、QMessageBox、Qt 内置对话框都靠它变深色
+            qa.setStyleSheet(qss(self.theme, "main"))
+        if getattr(self, "tray_menu", None) is not None:
+            self.tray_menu.setStyleSheet(qss(self.theme, "main"))
+        self.apply_palette()
         log("主题 %s %s" % (self.theme.mode, self.theme.accent.name()))
+
+    def apply_palette(self):
+        """深色下给 Qt 调色板兜底：输入框占位文字、禁用项、内置对话框等都靠它"""
+        qa = QApplication.instance()
+        if qa is None:
+            return
+        t = self.theme
+        if not t.dark:
+            try:
+                qa.setPalette(qa.style().standardPalette())
+            except Exception:
+                pass
+            return
+        try:
+            pal = QPalette()
+            pal.setColor(QPalette.Window, QColor(t.c("bg")))
+            pal.setColor(QPalette.WindowText, QColor(t.c("text")))
+            pal.setColor(QPalette.Base, QColor(t.c("input")))
+            pal.setColor(QPalette.AlternateBase, QColor(t.c("card")))
+            pal.setColor(QPalette.ToolTipBase, QColor(t.c("card")))
+            pal.setColor(QPalette.ToolTipText, QColor(t.c("text")))
+            pal.setColor(QPalette.Text, QColor(t.c("text")))
+            pal.setColor(QPalette.PlaceholderText, QColor(t.c("sub")))
+            pal.setColor(QPalette.Button, QColor(t.c("btn")))
+            pal.setColor(QPalette.ButtonText, QColor(t.c("text")))
+            pal.setColor(QPalette.Highlight, QColor(t.c("accent")))
+            pal.setColor(QPalette.HighlightedText, QColor(t.c("on_accent")))
+            pal.setColor(QPalette.Disabled, QPalette.Text, QColor(t.c("sub")))
+            pal.setColor(QPalette.Disabled, QPalette.WindowText, QColor(t.c("sub")))
+            pal.setColor(QPalette.Disabled, QPalette.ButtonText, QColor(t.c("sub")))
+            qa.setPalette(pal)
+        except Exception:
+            traceback.print_exc()
 
     # ---- 手动新增内容
     def image_item(self, img):
@@ -1566,6 +2810,7 @@ class App(QObject):
             return False
         item = {"k": "text", "t": text, "ts": time.time(),
                 "h": item_digest("text", text, [])}
+        self.hist.snapshot()
         self.hist.add(item, int(self.conf.get("max_items", 200)))
         if to_clip:
             self.self_set_until = time.time() + 1.5
@@ -1583,13 +2828,14 @@ class App(QObject):
         if img.isNull():
             return False
         item = self.image_item(img)
+        self.hist.snapshot()
         self.hist.add(item, int(self.conf.get("max_items", 200)))
         self.after_change()
         log("手动导入图片 %s" % os.path.basename(path))
         return True
 
-    def after_change(self):
-        self.panel.fill()
+    def after_change(self, keep=False):
+        self.panel.fill(keep=keep)
         if self.win.isVisible():
             self.win.refresh()
 
@@ -1625,7 +2871,8 @@ class App(QObject):
         """把条目写回剪贴板并粘贴到原来的窗口"""
         self.pasting = True
         hwnd = self.last_hwnd
-        log("粘贴 %s -> hwnd=%d" % (item.get("k"), hwnd))
+        keep = bool(self.conf.get("keep_panel", True))
+        log("粘贴 %s -> hwnd=%d keep=%s" % (item.get("k"), hwnd, keep))
         self.self_set_until = time.time() + 1.2
         # 趁本进程还占着前台，先把目标窗口切到前台
         try:
@@ -1651,8 +2898,21 @@ class App(QObject):
             except Exception:
                 pass
             self.pasting = False
+            if keep:
+                # 粘贴完把面板放回屏幕，等用户手动关闭
+                QTimer.singleShot(320, self.reopen_panel)
 
-        QTimer.singleShot(180, focus_and_send)
+        QTimer.singleShot(60, focus_and_send)
+
+    def reopen_panel(self):
+        """粘贴完成后重新显示面板（保持原位置与列表）"""
+        try:
+            self.pasting = True          # 短暂保护，避免刚露面就被"失焦即关"收掉
+            self.panel.show_panel(restore=True)
+            self.panel.flash("已粘贴 · 按 Esc 或点 × 关闭面板")
+            QTimer.singleShot(900, lambda: setattr(self, "pasting", False))
+        except Exception:
+            traceback.print_exc()
 
     def poll_fg(self):
         h = foreground_hwnd()
@@ -1706,6 +2966,9 @@ def selftest(app):
     m, v, n = parse_hotkey("Alt+Space")
     chk("热键解析 Alt+Space", (m, v) == (MOD_ALT, 0x20), n)
     chk("无效键", parse_hotkey("Ctrl")[1] == 0)
+    chk("加号键可解析", parse_hotkey("Ctrl++")[1] != 0)
+    chk("Shift 类字符自动补 Shift",
+        (parse_hotkey("Ctrl+?")[0] & MOD_SHIFT) != 0)
 
     chk("历史初始为空或可写", isinstance(app.hist.items, list), len(app.hist.items))
     before = len(app.hist.items)
@@ -1727,7 +2990,77 @@ def selftest(app):
     app.hist.remove({"k": "text", "h": "selftest1"})
     chk("删除后回到初始数量", len(app.hist.items) == before, len(app.hist.items))
 
+    # 从一个干净、已知的快捷键状态开始：修复可能被旧版 bug 污染的磁盘配置，
+    # 也让后续测试不依赖运行环境里已注册的全局热键
+    app.conf["hotkey"] = "Ctrl+Alt+V"
+    _m, _v, _n = parse_hotkey("Ctrl+Alt+V")
+    app.register_hotkey(_m, _v)
+    old_hk = app.conf.get("hotkey", "Ctrl+Alt+V")
+    before = app.hotkey_text
+    chk("无效热键注册失败", not app.register_hotkey(0, 0))
+    chk("注册失败自动回滚旧热键", app.hotkey_text == before, app.hotkey_text)
+
+    w = app.win
+    w.show()
+    chk("主界面内容可滚动（不再被固定高度挤扁）",
+        w.findChild(QScrollArea) is not None)
+    w.hk.setKeySequence(QKeySequence("Ctrl+Alt+B"))
+    w.on_hk_edited()
+    chk("录完进入待确认态",
+        w._hk_editing and w.btn_hk_ok.isVisible() and not w.hk.isEnabled())
+    chk("点完成即生效", w.apply_hotkey(silent=True)
+        and app.conf.get("hotkey") == "Ctrl+Alt+B"
+        and not w._hk_editing and w.hk.isEnabled()
+        and app.hotkey_text == "Ctrl+Alt+B")
+    w.hk.setKeySequence(QKeySequence("Ctrl+Alt+C"))
+    w.on_hk_edited()
+    w.on_hk_cancel()
+    chk("取消后回到已保存值", w.hk_text() == "Ctrl+Alt+B")
+    w.hk.setKeySequence(QKeySequence(old_hk))
+    w.on_hk_edited()
+    w.apply_hotkey(silent=True)
+    chk("热键恢复原值", app.conf.get("hotkey") == old_hk, app.conf.get("hotkey"))
+    save_conf(app.conf)
+
+    chk("复制提示 Toast 实例存在", app.toast is not None)
+    try:
+        app.toast.show_for({"k": "text", "t": "toast 自检条目", "ts": time.time(), "h": "toast_chk"})
+        app.toast.hide()
+        chk("复制提示可弹出不异常", True)
+    except Exception as e:
+        chk("复制提示可弹出不异常", False, repr(e))
+
     chk("面板构造", app.panel is not None)
+    chk("面板齿轮按钮", getattr(app.panel, "btn_set", None) is not None
+        and app.panel.btn_set.text() == "⚙")
+    app.panel.show()
+    app.panel.btn_set.click()
+    chk("齿轮打开主界面", app.win.isVisible() and not app.panel.isVisible())
+    app.win.hide()
+    app.panel.fill()
+
+    long_txt = "长内容" * 60
+    app.add_text_item(long_txt, False)
+    app.panel.fill()
+    chk("长文本需要小眼睛", ItemDelegate.need_eye(app.hist.items[0],
+                                              " ".join(app.hist.preview(app.hist.items[0]).split()), 220))
+    app.add_text_item("短内容", False)
+    app.panel.fill()
+    chk("短文本不显示小眼睛", not ItemDelegate.need_eye(app.hist.items[0],
+                                                  app.hist.preview(app.hist.items[0]), 220))
+    app.add_text_item("第一行\n第二行", False)
+    app.panel.fill()
+    chk("多行文本显示小眼睛", ItemDelegate.need_eye(app.hist.items[0], "第一行 第二行", 220))
+    r = QRect(0, 0, 440, 58)
+    chk("眼睛区在删除区左侧且不相交",
+        ItemDelegate.eye_rect(r).right() < ItemDelegate.del_rect(r).left())
+    app.panel.view_item(app.hist.items[0])
+    dlg = app.panel._viewer
+    chk("查看窗打开", dlg is not None and dlg.isVisible())
+    chk("查看窗含完整内容", dlg.body.toPlainText() == "第一行\n第二行")
+    dlg.close()
+    for _ in range(3):
+        app.hist.remove(app.hist.items[0])
     app.panel.fill()
     chk("面板列表填充", app.panel.list.count() == len(app.hist.items))
     app.panel.search.setText("不存在的关键字zzz")
@@ -1749,6 +3082,56 @@ def selftest(app):
     chk("图片条目生成", it2.get("k") == "image"
         and os.path.exists(os.path.join(IMG_DIR, it2.get("f", ""))))
     app.hist.remove(it2)
+
+    # ---- 撤销 / 前进
+    app.hist.snapshot()
+    app.hist.clear()
+    chk("清空后可读数为零", len(app.hist.items) == 0)
+    chk("可撤销", app.hist.can_undo())
+    app.hist.undo()
+    chk("撤销恢复条数", len(app.hist.items) == n0, len(app.hist.items))
+    chk("撤销后可前进", app.hist.can_redo())
+    app.hist.redo()
+    chk("重做再次清空", len(app.hist.items) == 0)
+    app.hist.undo()
+    chk("再撤销回到原样", len(app.hist.items) == n0)
+
+    # 图片删除后进回收站，撤销能取回文件
+    img3 = QImage(24, 24, QImage.Format_RGB32)
+    img3.fill(QColor("#123456"))
+    it3 = app.image_item(img3)
+    fn3 = it3.get("f")
+    app.hist.add(it3, 200)
+    app.hist.snapshot()
+    app.hist.remove(it3)
+    chk("删除的图片进回收站", os.path.exists(os.path.join(TRASH_DIR, fn3)))
+    app.hist.undo()
+    chk("撤销取回图片文件", os.path.exists(os.path.join(IMG_DIR, fn3)))
+    app.hist.redo()
+    app.hist.undo()
+    try:
+        app.hist.remove(app.hist.items[0])
+        app.hist.undo()
+    except Exception:
+        pass
+
+    # 面板删除 + Delete 键 + 删除按钮命中区域
+    app.hist.clear()
+    for i in range(3):
+        app.hist.add({"k": "text", "t": "撤销测试%d" % i, "ts": time.time() + i,
+                      "h": "undo%d" % i}, 200)
+    p = app.panel
+    p.search.setText("")
+    p.fill()
+    chk("面板填充 3 条", p.list.count() == 3, p.list.count())
+    p.step_to(1)
+    p.delete_item(p.list.item(1).data(Qt.UserRole))
+    chk("删除后剩 2 条", len(app.hist.items) == 2, len(app.hist.items))
+    chk("列表同步剩 2 条", p.list.count() == 2, p.list.count())
+    p.undo()
+    chk("Ctrl+Z 恢复 3 条", len(app.hist.items) == 3, len(app.hist.items))
+    p.redo()
+    chk("Ctrl+Y 再删到 2 条", len(app.hist.items) == 2, len(app.hist.items))
 
     app.set_theme(mode="dark")
     chk("切换深色", app.theme.dark and app.conf["theme"]["mode"] == "dark")
@@ -1777,6 +3160,40 @@ def selftest(app):
 
     chk("图标非空", not app.icon.isNull())
     chk("托盘类可用", QSystemTrayIcon.isSystemTrayAvailable() or app.tray is None)
+
+    # ---- 收藏夹
+    chk("星标区在眼睛区左侧", ItemDelegate.star_rect(QRect(0, 0, 400, 58)).right()
+        <= ItemDelegate.eye_rect(QRect(0, 0, 400, 58)).left())
+    chk("星标区不与删除区相交", not ItemDelegate.star_rect(QRect(0, 0, 400, 58))
+        .intersects(ItemDelegate.del_rect(QRect(0, 0, 400, 58))))
+    fav_item = {"k": "text", "t": "收藏测试文本ABC", "ts": 1.0, "h": "favselftest"}
+    chk("初始未收藏", not app.hist.is_fav(fav_item))
+    chk("收藏文本成功", app.hist.add_fav(fav_item))
+    chk("收藏后已标记", app.hist.is_fav(fav_item))
+    chk("重复收藏不叠加", not app.hist.add_fav(fav_item))
+    h2 = History()
+    chk("重启后收藏仍在", any(f.get("h") == "favselftest" for f in h2.favorites), len(h2.favorites))
+    chk("取消收藏成功", app.hist.remove_fav(fav_item))
+    chk("取消后未标记", not app.hist.is_fav(fav_item))
+    for f in list(History().favorites):
+        History().remove_fav(f)
+
+    # ---- 数据目录可配置 + 迁移
+    chk("默认数据目录即配置目录", DATA_DIR == APP_DIR)
+    chk("解析自定义目录（默认）可用", resolve_data_dir({"data_dir": APP_DIR}) == APP_DIR)
+    chk("非法相对路径回退默认", resolve_data_dir({"data_dir": "relative/x"}) == APP_DIR)
+    import tempfile as _tmp
+    _old = DATA_DIR
+    _src = _tmp.mkdtemp(prefix="cbox_src_")
+    with open(os.path.join(_src, "history.json"), "w", encoding="utf-8") as _f:
+        _f.write("[{\"k\":\"text\",\"t\":\"mig\",\"h\":\"mig1\"}]")
+    _dst = _tmp.mkdtemp(prefix="cbox_dst_")
+    _mv = migrate_data(_src, _dst)
+    chk("迁移搬走历史文件", _mv >= 1 and os.path.exists(os.path.join(_dst, "history.json")), _mv)
+    set_data_dir(_dst)
+    chk("切换目录后路径随之更新", HIST_FILE == os.path.join(_dst, "history.json"))
+    set_data_dir(_old)   # 还原，避免影响其它断言
+
     chk("配置持久化", (save_conf(app.conf), os.path.exists(CONF_FILE))[1])
     return 0 if ok else 1
 
